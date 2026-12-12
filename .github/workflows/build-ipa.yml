@@ -1,0 +1,54 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Show Xcode versions
+        run: |
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+
+      - name: Select newest Xcode
+        run: |
+          newest="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          echo "DEVELOPER_DIR=$newest/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Using $newest"
+
+      - name: Install Metal Toolchain
+        run: |
+          xcrun --sdk iphoneos -f metal || xcodebuild -downloadComponent MetalToolchain
+          xcrun --sdk iphoneos -f metal
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Prepare (metallib, pub get, pods)
+        run: ./scripts/prepare.sh
+
+      - name: Build iOS app without signing
+        run: flutter build ios --release --no-codesign
+
+      - name: Package IPA
+        run: |
+          mkdir -p out/Payload
+          cp -R build/ios/iphoneos/Runner.app out/Payload/
+          codesign -d --entitlements :- out/Payload/Runner.app 2>/dev/null || true
+          cd out && zip -qry PocketQwen4-unsigned.ipa Payload
+          ls -lh PocketQwen4-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketQwen4-unsigned-ipa
+          path: out/PocketQwen4-unsigned.ipa
+          retention-days: 14
