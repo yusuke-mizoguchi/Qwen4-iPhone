@@ -131,6 +131,8 @@ public struct QwenResponse: Sendable {
     /// Speculative decoding only: drafted tokens and how many of them were kept.
     public let draftTokens: Int?
     public let acceptedTokens: Int?
+    /// Why MTP speculative decoding did not run for this reply, when it was requested.
+    public let speculativeNote: String?
 
     public var decodeTokensPerSecond: Double {
         decodeSeconds > 0 ? Double(outputTokens) / decodeSeconds : 0
@@ -158,6 +160,8 @@ public struct QwenResponse: Sendable {
         self.reachedOutputLimit = reachedOutputLimit
         self.draftTokens = metrics["draftTokens"] as? Int
         self.acceptedTokens = metrics["acceptedTokens"] as? Int
+        let note = metrics["speculativeNote"] as? String
+        self.speculativeNote = (note?.isEmpty ?? true) ? nil : note
     }
 }
 

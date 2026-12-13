@@ -165,7 +165,9 @@ llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
     model(model),
-    moe_slots(model.moe_slot_bank_enabled() ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
+    // the MTP draft context only runs the MTP block, whose experts are not streamed
+    moe_slots(model.moe_slot_bank_enabled() && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP
+              ? std::make_unique<llama_moe_slot_runtime>(model) : nullptr),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {

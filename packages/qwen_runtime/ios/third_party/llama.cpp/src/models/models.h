@@ -2366,7 +2366,12 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
 
-    private:
+    protected:
+        // lets graph_mtp reuse the layer helpers without building the trunk
+        struct no_build {};
+        graph(const llama_model & model, const llm_graph_params & params, no_build) :
+            llm_build_delta_net_base(params), model(model) {}
+
         const llama_model & model;
         std::unordered_map<ggml_tensor *, ggml_tensor *> rs_rows;
 
@@ -2391,6 +2396,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                 ggml_tensor * x, int64_t state_cols, int64_t channels, int il);
         ggml_tensor * build_inp_ple(const llama_kv_cache_context * mctx);
         ggml_tensor * build_ple(llm_graph_input_rs * inp, ggml_tensor * emb, ggml_tensor * hidden, int il);
+    };
+
+    // MTP draft head (ported from upstream llama.cpp src/models/qwen4exp.cpp graph_mtp)
+    struct graph_mtp : public graph {
+        graph_mtp(const llama_model & model, const llm_graph_params & params);
     };
 };
 

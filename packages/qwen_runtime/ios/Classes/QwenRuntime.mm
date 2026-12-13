@@ -216,8 +216,11 @@ struct Session {
   bool useQ8Cache = false;
   // MTP speculative decoding (experimental): the model was loaded with its MTP layer.
   bool mtpLoaded = false;
+  bool mtpRequested = false;
   llama_context *draftContext = nullptr;
   common_speculative *speculative = nullptr;
+  // Why speculative decoding is not running, shown under the reply.
+  std::string mtpNote;
   std::string projectorPath;
   std::string projectorVersion;
   llama_batch batch = {};
@@ -547,11 +550,24 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
 
 // Creates the MTP draft context and speculative driver. On any failure the session keeps
 // ordinary one-token decoding, so the switch can never make a reply impossible.
+std::string diagTail(size_t limit = 240) {
+  std::string log = diagTake();
+  while (!log.empty() && (log.back() == '\n' || log.back() == ' ')) log.pop_back();
+  if (log.size() > limit) log.erase(0, log.size() - limit);
+  return log;
+}
+
 void setUpSpeculative(Session &state) {
+  state.mtpNote.clear();
+  diagTake();
+  if (llama_model_n_layer_nextn(state.model) <= 0) {
+    state.mtpNote = "model has no MTP layer";
+    return;
+  }
   const auto rollback = common_context_can_seq_rm(state.context);
   llama_memory_clear(llama_get_memory(state.context), true);
   if (rollback != COMMON_CONTEXT_SEQ_RM_TYPE_PART && rollback != COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
-    diagAppend("MTP off: the context cannot roll back rejected drafts.\n");
+    state.mtpNote = "context cannot roll back drafts";
     return;
   }
   auto params = llama_context_default_params();
@@ -566,7 +582,7 @@ void setUpSpeculative(Session &state) {
   params.ctx_other = state.context;
   state.draftContext = llama_init_from_model(state.model, params);
   if (!state.draftContext) {
-    diagAppend("MTP off: could not create the draft context.\n");
+    state.mtpNote = "draft context failed: " + diagTail();
     return;
   }
   common_params_speculative speculative;
@@ -579,7 +595,7 @@ void setUpSpeculative(Session &state) {
   if (!state.speculative) {
     llama_free(state.draftContext);
     state.draftContext = nullptr;
-    diagAppend("MTP off: could not start speculative decoding.\n");
+    state.mtpNote = "speculative init failed: " + diagTail();
   }
 }
 
@@ -759,10 +775,21 @@ NSDictionary *generateSpeculative(Session &state, NSDictionary *request, int max
       ? 128 : image.dimension == MaxImageDimension ? 512 : 256;
   // The model load sets the per-layer Expert cache window.
   if (!_session || _session->modelPaths != paths || _session->modelVersion != version ||
-      _session->useQ8Cache != useQ8Cache || _session->mtpLoaded != useMTP) {
+      _session->useQ8Cache != useQ8Cache || _session->mtpRequested != useMTP) {
     _session.reset();
-    _session = loadModel(paths, batchSize, useQ8Cache, useMTP, shouldContinue, error);
-    if (_session) _session->modelVersion = std::move(version);
+    NSError *mtpError = nil;
+    _session = loadModel(paths, batchSize, useQ8Cache, useMTP, shouldContinue, useMTP ? &mtpError : error);
+    if (!_session && useMTP && shouldContinue()) {
+      // Never let the experimental switch make the model unusable: load it without MTP.
+      std::string why = mtpError.localizedDescription.UTF8String ?: "";
+      if (why.size() > 240) why.erase(0, why.size() - 240);
+      _session = loadModel(paths, batchSize, useQ8Cache, false, shouldContinue, error);
+      if (_session) _session->mtpNote = "load with MTP failed: " + why;
+    }
+    if (_session) {
+      _session->modelVersion = std::move(version);
+      _session->mtpRequested = useMTP;
+    }
   }
   return _session && shouldContinue() && initializeContext(*_session, contextSize, batchSize, error);
 }
@@ -839,6 +866,16 @@ NSDictionary *generateSpeculative(Session &state, NSDictionary *request, int max
     if (thinking && promptEnd != std::string::npos && promptEnd >= 6 &&
         prompt.compare(promptEnd - 6, 7, "<think>") == 0) onToken(@"<think>\n");
 
+    std::string speculativeNote;
+    if ([request[@"speculative"] boolValue]) {
+      if (!state.mtpLoaded) {
+        speculativeNote = state.useQ8Cache ? "long context (Q8 cache)"
+            : state.mtpNote.empty() ? "model loaded without MTP" : state.mtpNote;
+      }
+      else if (!state.speculative) speculativeNote = state.mtpNote.empty() ? "not set up" : state.mtpNote;
+      else if (!image.path.empty()) speculativeNote = "image input";
+      else if (state.liveTokens.empty()) speculativeNote = "empty history";
+    }
     if (state.speculative && image.path.empty() && !state.liveTokens.empty()) {
       return generateSpeculative(state, request, maxTokens, limit, start, prefillMs, inputTokens,
                                  shouldContinue, onToken, error);
@@ -886,7 +923,8 @@ NSDictionary *generateSpeculative(Session &state, NSDictionary *request, int max
     return @{@"inputTokens": @(inputTokens), @"cachedTokens": @(state.cachedCells),
              @"outputTokens": @(generated), @"prefillMs": @(prefillMs), @"firstTokenMs": @(firstTokenMs),
              @"decodeMs": @(millisecondsSince(decodeStart)), @"context": @(limit),
-             @"limitReached": @(generated == maxTokens)};
+             @"limitReached": @(generated == maxTokens),
+             @"speculativeNote": nativeString(speculativeNote)};
   } catch (const std::exception &) {
     if (_session && _session->context) _session->resetSequence();
     fail(error, QwenErrorDecode, @"Qwen4 could not process the request.");

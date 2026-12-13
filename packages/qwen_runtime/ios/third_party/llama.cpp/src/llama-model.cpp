@@ -2847,15 +2847,19 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     llama_memory_i * res;
 
     if (arch == LLM_ARCH_QWEN4EXP) {
-        if (cparams.n_seq_max != 1 || params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-            throw std::runtime_error("Qwen4 requires a single sequence without MTP");
+        // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+        const bool mtp = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        if (cparams.n_seq_max != 1) {
+            throw std::runtime_error("Qwen4 requires a single sequence");
         }
         if (cparams.n_ctx_seq > hparams.indexer_top_k) {
             if (hparams.indexer_kpool == 0) {
                 throw std::runtime_error("Qwen4 long contexts require a GGUF with QSA indexer weights");
             }
-            const auto filter_attn = [&](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
-            const auto filter_recr = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_recr(il); };
+            const auto filter_attn = [this, mtp](uint32_t il) {
+                return mtp ? il >= hparams.n_layer() : (il < hparams.n_layer() && !hparams.is_recr(il));
+            };
+            const auto filter_recr = [this, mtp](uint32_t il) { return !mtp && il < hparams.n_layer() && hparams.is_recr(il); };
             const auto filter_idx = [&](uint32_t il) { return filter_attn(il) && hparams.dsv4_compress_ratios[il] > 0; };
             return new llama_memory_hybrid_idx(
                     *this, params.type_k, params.type_v, !cparams.flash_attn,
@@ -3125,6 +3129,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_recr = [&](uint32_t il) {
                             return il < hparams.n_layer() && hparams.is_recr(il);
                         };
+                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_recr = [&](uint32_t)    { return false; };
+                        }
 
                     }
 
