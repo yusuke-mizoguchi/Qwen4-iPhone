@@ -75,6 +75,9 @@ public struct QwenOptions: Sendable {
     public var minP: Double
     public var repeatPenalty: Double
     public var repeatWindow: Int
+    /// Experimental: draft tokens with the model's MTP layer and verify them in one batch.
+    /// Changing it reloads the model.
+    public var speculative: Bool
 
     public init(
         context: QwenContext = .tokens2048,
@@ -86,7 +89,8 @@ public struct QwenOptions: Sendable {
         topK: Int = 40,
         minP: Double = 0.05,
         repeatPenalty: Double = 1.1,
-        repeatWindow: Int = 128
+        repeatWindow: Int = 128,
+        speculative: Bool = false
     ) {
         self.context = context
         self.maxOutputTokens = maxOutputTokens
@@ -98,6 +102,7 @@ public struct QwenOptions: Sendable {
         self.minP = minP
         self.repeatPenalty = repeatPenalty
         self.repeatWindow = repeatWindow
+        self.speculative = speculative
     }
 
     func validate() throws {
@@ -123,6 +128,9 @@ public struct QwenResponse: Sendable {
     public let firstTokenSeconds: Double?
     public let decodeSeconds: Double
     public let reachedOutputLimit: Bool
+    /// Speculative decoding only: drafted tokens and how many of them were kept.
+    public let draftTokens: Int?
+    public let acceptedTokens: Int?
 
     public var decodeTokensPerSecond: Double {
         decodeSeconds > 0 ? Double(outputTokens) / decodeSeconds : 0
@@ -148,6 +156,8 @@ public struct QwenResponse: Sendable {
         self.firstTokenSeconds = firstTokenMs > 0 ? firstTokenMs / 1000 : nil
         self.decodeSeconds = decodeMs / 1000
         self.reachedOutputLimit = reachedOutputLimit
+        self.draftTokens = metrics["draftTokens"] as? Int
+        self.acceptedTokens = metrics["acceptedTokens"] as? Int
     }
 }
 

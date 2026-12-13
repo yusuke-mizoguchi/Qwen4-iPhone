@@ -79,6 +79,7 @@ public final class QwenSession: @unchecked Sendable {
             "minP": options.minP,
             "repeatPenalty": options.repeatPenalty,
             "repeatWindow": options.repeatWindow,
+            "speculative": options.speculative,
         ]
         let photoMessages = messages.indices.filter { messages[$0].image != nil }
         guard photoMessages.count <= 1 else { throw QwenSessionError.multipleImages }

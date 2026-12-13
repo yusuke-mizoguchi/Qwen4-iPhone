@@ -13,6 +13,8 @@
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "sampling.h"
+#include "speculative.h"
 
 #include <algorithm>
 #include <chrono>
@@ -53,6 +55,8 @@ constexpr int MaxFP16Context = 65536;
 constexpr int MaxContext = 131072;
 constexpr int MaxReplyTokens = 2048;
 constexpr int Threads = 4;
+// MTP speculative decoding: draft tokens per verification step.
+constexpr int DraftMax = 3;
 constexpr int MaxImageDimension = 768;
 constexpr int VisionTokenLimit = (MaxImageDimension / 32) * (MaxImageDimension / 32);
 
@@ -210,6 +214,10 @@ struct Session {
   std::vector<std::string> modelPaths;
   std::string modelVersion;
   bool useQ8Cache = false;
+  // MTP speculative decoding (experimental): the model was loaded with its MTP layer.
+  bool mtpLoaded = false;
+  llama_context *draftContext = nullptr;
+  common_speculative *speculative = nullptr;
   std::string projectorPath;
   std::string projectorVersion;
   llama_batch batch = {};
@@ -238,6 +246,10 @@ struct Session {
 
   void clearContext() {
     clearProjector();
+    if (speculative) common_speculative_free(speculative);
+    speculative = nullptr;
+    if (draftContext) llama_free(draftContext);
+    draftContext = nullptr;
     if (context) llama_free(context);
     context = nullptr;
     if (batchSize) llama_batch_free(batch);
@@ -252,10 +264,13 @@ struct Session {
     liveTokens.clear();
     llama_synchronize(context);
     llama_memory_clear(llama_get_memory(context), true);
+    if (draftContext) llama_memory_clear(llama_get_memory(draftContext), true);
     positions = cells = cachedCells = 0;
   }
 
   void savePrefix(const std::string &prompt, const ImageInput &image) {
+    // A restored target state would leave the MTP context out of step.
+    if (speculative) return;
     const size_t size = llama_state_seq_get_size(context, 0);
     if (!size) return;
 #if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
@@ -307,6 +322,9 @@ struct Session {
       ggml_metal_clear_last_error();
       if (llama_decode(context, batch) != 0) {
         return metalFailure(error, QwenErrorDecode, @"Could not evaluate Qwen4 tokens.");
+      }
+      if (speculative && !common_speculative_process(speculative, batch)) {
+        return fail(error, QwenErrorDecode, @"Could not update the MTP draft.");
       }
       positions += size;
       cells += size;
@@ -439,7 +457,7 @@ std::string formatPrompt(Session &state, NSArray *messages, int imageIndex,
 }
 
 std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int requestedBatch, bool useQ8Cache,
-                                   QwenShouldContinue shouldContinue, NSError **error) {
+                                   bool useMTP, QwenShouldContinue shouldContinue, NSError **error) {
 #if TARGET_OS_SIMULATOR
   fail(error, QwenErrorUnsupportedDevice, @"Run inference on a physical iPhone.");
   return nullptr;
@@ -471,6 +489,7 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
   }
   auto state = std::make_unique<Session>();
   state->useQ8Cache = useQ8Cache;
+  state->mtpLoaded = useMTP;
   int expertWindow = 16;
   if (available >= 7 * GiB) expertWindow = 32;
   else if (available >= 6 * GiB || (requestedBatch <= 256 && available >= 5 * GiB + 3 * GiB / 4)) expertWindow = 24;
@@ -487,7 +506,7 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
   params.n_gpu_layers = 999;
   params.load_mode = LLAMA_LOAD_MODE_MMAP;
   params.use_extra_bufts = false;
-  params.load_mtp = false;
+  params.load_mtp = useMTP;
   params.moe_gguf_decode_window = useQ8Cache ? 16 : expertWindow;
   params.progress_callback = [](float, void *data) -> bool {
     return ((__bridge QwenShouldContinue)data)();
@@ -526,6 +545,44 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
 #endif
 }
 
+// Creates the MTP draft context and speculative driver. On any failure the session keeps
+// ordinary one-token decoding, so the switch can never make a reply impossible.
+void setUpSpeculative(Session &state) {
+  const auto rollback = common_context_can_seq_rm(state.context);
+  llama_memory_clear(llama_get_memory(state.context), true);
+  if (rollback != COMMON_CONTEXT_SEQ_RM_TYPE_PART && rollback != COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+    diagAppend("MTP off: the context cannot roll back rejected drafts.\n");
+    return;
+  }
+  auto params = llama_context_default_params();
+  params.n_ctx = llama_n_ctx(state.context);
+  params.n_batch = params.n_ubatch = state.batchSize;
+  params.n_threads = params.n_threads_batch = Threads;
+  params.n_rs_seq = DraftMax;
+  const auto limits = common_speculative_get_output_limits(state.batchSize, 1, DraftMax);
+  params.n_outputs_max = limits.total;
+  params.n_outputs_max_per_seq = limits.per_seq;
+  params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+  params.ctx_other = state.context;
+  state.draftContext = llama_init_from_model(state.model, params);
+  if (!state.draftContext) {
+    diagAppend("MTP off: could not create the draft context.\n");
+    return;
+  }
+  common_params_speculative speculative;
+  speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+  speculative.draft.n_max = DraftMax;
+  speculative.draft.n_min = 0;
+  speculative.draft.ctx_tgt = state.context;
+  speculative.draft.ctx_dft = state.draftContext;
+  state.speculative = common_speculative_init(speculative, 1);
+  if (!state.speculative) {
+    llama_free(state.draftContext);
+    state.draftContext = nullptr;
+    diagAppend("MTP off: could not start speculative decoding.\n");
+  }
+}
+
 bool initializeContext(Session &state, int contextSize, int batchSize, NSError **error) {
   if (state.context && state.requestedContext == contextSize && state.requestedBatch == batchSize) {
     return true;
@@ -538,6 +595,12 @@ bool initializeContext(Session &state, int contextSize, int batchSize, NSError *
     params.n_ctx = contextSize;
     params.n_batch = params.n_ubatch = candidate;
     params.n_threads = params.n_threads_batch = Threads;
+    if (state.mtpLoaded) {
+      params.n_rs_seq = DraftMax;
+      const auto limits = common_speculative_get_output_limits(candidate, 1, DraftMax);
+      params.n_outputs_max = limits.total;
+      params.n_outputs_max_per_seq = limits.per_seq;
+    }
     if (state.useQ8Cache) {
       params.type_k = params.type_v = GGML_TYPE_Q8_0;
       params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -549,12 +612,133 @@ bool initializeContext(Session &state, int contextSize, int batchSize, NSError *
       state.batchSize = candidate;
       state.requestedContext = contextSize;
       state.requestedBatch = batchSize;
+      if (state.mtpLoaded) setUpSpeculative(state);
       return true;
     }
     if (candidate <= 32) break;
     candidate = candidate > 64 ? 64 : 32;
   }
   return metalFailure(error, QwenErrorMemory, @"Could not allocate the Qwen4 context. Try a smaller context or close other apps.");
+}
+
+// Generates with MTP speculative decoding: the MTP head drafts up to DraftMax tokens,
+// the target verifies them in one batch and keeps the matching prefix. The sampler
+// decides every kept token, so the reply follows the same sampling as one-token decoding.
+NSDictionary *generateSpeculative(Session &state, NSDictionary *request, int maxTokens, int limit,
+                                  Clock::time_point start, double prefillMs, int inputTokens,
+                                  QwenShouldContinue shouldContinue, QwenTokenHandler onToken, NSError **error) {
+  common_params_sampling params;
+  params.temp = [request[@"temperature"] floatValue];
+  params.top_k = [request[@"topK"] intValue];
+  params.top_p = [request[@"topP"] floatValue];
+  params.min_p = [request[@"minP"] floatValue];
+  params.penalty_last_n = [request[@"repeatWindow"] intValue];
+  params.penalty_repeat = [request[@"repeatPenalty"] floatValue];
+  params.seed = LLAMA_DEFAULT_SEED;
+  std::unique_ptr<common_sampler, decltype(&common_sampler_free)> sampler(
+      common_sampler_init(state.model, params), common_sampler_free);
+  if (!sampler) {
+    fail(error, QwenErrorDecode, @"Could not create the Qwen4 sampler.");
+    return nil;
+  }
+  const auto decodeStart = Clock::now();
+  double firstTokenMs = 0;
+  std::string pending;
+  int generated = 0;
+  int drafted = 0;
+  int accepted = 0;
+  auto emit = [&](llama_token token) -> bool {
+    if (llama_vocab_is_eog(state.vocab, token)) return false;
+    char piece[512];
+    const int length = llama_token_to_piece(state.vocab, token, piece, sizeof(piece), 0, true);
+    if (length > 0) pending.append(piece, length);
+    const auto text = takeUtf8Text(pending, false);
+    if (!text.empty()) {
+      if (firstTokenMs == 0) firstTokenMs = millisecondsSince(start);
+      onToken(nativeString(text));
+    }
+    generated++;
+    return true;
+  };
+
+  llama_token last = common_sampler_sample(sampler.get(), state.context, -1);
+  common_sampler_accept(sampler.get(), last, true);
+  llama_tokens history = state.liveTokens;
+  common_speculative_begin(state.speculative, 0, history);
+  bool done = !emit(last);
+  llama_tokens draft;
+  auto *targetMemory = llama_get_memory(state.context);
+  auto *draftMemory = llama_get_memory(state.draftContext);
+  while (!done && generated < maxTokens && shouldContinue()) {
+    @autoreleasepool {
+      const int room = std::min({limit - state.positions - 2, maxTokens - generated - 1, DraftMax,
+                                 state.batchSize - 1});
+      draft.clear();
+      if (room > 0) {
+        auto &draftParams = common_speculative_get_draft_params(state.speculative, 0);
+        draftParams = {true, room, state.positions, last, &history, &draft};
+        common_speculative_draft(state.speculative);
+        llama_memory_seq_rm(draftMemory, 0, state.positions, -1);
+        if (static_cast<int>(draft.size()) > room) draft.resize(room);
+      }
+      const int count = 1 + static_cast<int>(draft.size());
+      state.batch.n_tokens = count;
+      for (int i = 0; i < count; i++) {
+        state.batch.token[i] = i == 0 ? last : draft[i - 1];
+        state.batch.pos[i] = state.positions + i;
+        state.batch.n_seq_id[i] = 1;
+        state.batch.seq_id[i][0] = 0;
+        state.batch.logits[i] = true;
+      }
+      ggml_metal_clear_last_error();
+      if (llama_decode(state.context, state.batch) != 0) {
+        state.resetSequence();
+        metalFailure(error, QwenErrorDecode, @"Could not decode Qwen4 draft tokens.");
+        return nil;
+      }
+      if (!common_speculative_process(state.speculative, state.batch)) {
+        state.resetSequence();
+        fail(error, QwenErrorDecode, @"Could not update the MTP draft.");
+        return nil;
+      }
+      const auto ids = common_sampler_sample_and_accept_n(sampler.get(), state.context, draft);
+      if (ids.empty()) {
+        state.resetSequence();
+        fail(error, QwenErrorDecode, @"Qwen4 returned no token.");
+        return nil;
+      }
+      common_speculative_accept(state.speculative, 0, static_cast<uint16_t>(ids.size() - 1));
+      drafted += static_cast<int>(draft.size());
+      accepted += static_cast<int>(ids.size()) - 1;
+      // The cache now holds `last` and the accepted drafts; the final id is not decoded yet.
+      history.push_back(last);
+      state.liveTokens.push_back(last);
+      for (size_t i = 0; i + 1 < ids.size(); i++) {
+        history.push_back(ids[i]);
+        state.liveTokens.push_back(ids[i]);
+      }
+      state.positions += static_cast<int>(ids.size());
+      state.cells += static_cast<int>(ids.size());
+      llama_memory_seq_rm(targetMemory, 0, state.positions, -1);
+      llama_memory_seq_rm(draftMemory, 0, state.positions, -1);
+      for (const auto id : ids) {
+        last = id;
+        if (!emit(id) || generated >= maxTokens) { done = true; break; }
+      }
+    }
+  }
+  llama_synchronize(state.context);
+  if (!shouldContinue()) {
+    state.resetSequence();
+    return nil;
+  }
+  const auto tail = takeUtf8Text(pending, true);
+  if (!tail.empty()) onToken(nativeString(tail));
+  return @{@"inputTokens": @(inputTokens), @"cachedTokens": @(state.cachedCells),
+           @"outputTokens": @(generated), @"prefillMs": @(prefillMs), @"firstTokenMs": @(firstTokenMs),
+           @"decodeMs": @(millisecondsSince(decodeStart)), @"context": @(limit),
+           @"limitReached": @(generated >= maxTokens),
+           @"draftTokens": @(drafted), @"acceptedTokens": @(accepted)};
 }
 
 }  // namespace
@@ -570,13 +754,14 @@ bool initializeContext(Session &state, int contextSize, int batchSize, NSError *
   auto version = stringValue(request[@"modelVersion"]);
   const int contextSize = std::clamp([request[@"context"] intValue], 512, MaxContext);
   const bool useQ8Cache = contextSize > MaxFP16Context;
+  const bool useMTP = [request[@"speculative"] boolValue] && !useQ8Cache;
   const int batchSize = contextSize > 2048 || image.path.empty()
       ? 128 : image.dimension == MaxImageDimension ? 512 : 256;
   // The model load sets the per-layer Expert cache window.
   if (!_session || _session->modelPaths != paths || _session->modelVersion != version ||
-      _session->useQ8Cache != useQ8Cache) {
+      _session->useQ8Cache != useQ8Cache || _session->mtpLoaded != useMTP) {
     _session.reset();
-    _session = loadModel(paths, batchSize, useQ8Cache, shouldContinue, error);
+    _session = loadModel(paths, batchSize, useQ8Cache, useMTP, shouldContinue, error);
     if (_session) _session->modelVersion = std::move(version);
   }
   return _session && shouldContinue() && initializeContext(*_session, contextSize, batchSize, error);
@@ -653,6 +838,11 @@ bool initializeContext(Session &state, int contextSize, int batchSize, NSError *
     const auto promptEnd = prompt.find_last_not_of(" \r\n\t");
     if (thinking && promptEnd != std::string::npos && promptEnd >= 6 &&
         prompt.compare(promptEnd - 6, 7, "<think>") == 0) onToken(@"<think>\n");
+
+    if (state.speculative && image.path.empty() && !state.liveTokens.empty()) {
+      return generateSpeculative(state, request, maxTokens, limit, start, prefillMs, inputTokens,
+                                 shouldContinue, onToken, error);
+    }
 
     std::string pending;
     int generated = 0;
