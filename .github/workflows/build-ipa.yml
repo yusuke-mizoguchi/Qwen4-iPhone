@@ -43,7 +43,15 @@ jobs:
         run: |
           mkdir -p out/Payload
           cp -R build/ios/iphoneos/Runner.app out/Payload/
-          codesign -d --entitlements :- out/Payload/Runner.app 2>/dev/null || true
+          # Impactor reads the entitlements it requests from the binary, so embed them
+          # with an ad-hoc signature (Impactor re-signs everything afterwards).
+          for f in out/Payload/Runner.app/Frameworks/*.framework; do
+            codesign --force --sign - --timestamp=none "$f"
+          done
+          codesign --force --sign - --timestamp=none \
+            --entitlements ios/Runner/Runner.entitlements out/Payload/Runner.app
+          codesign -d --entitlements - out/Payload/Runner.app
+          codesign -d --entitlements - out/Payload/Runner.app 2>&1 | grep -q increased-memory-limit
           cd out && zip -qry PocketQwen4-unsigned.ipa Payload
           ls -lh PocketQwen4-unsigned.ipa
 
