@@ -632,6 +632,11 @@ struct llama_moe_slot_runtime::impl {
             auto & state = layers[il];
             const auto & layer = model.layers[il];
 
+            // MTP (nextn) blocks sit past n_layer and keep whole, unstreamed expert tensors
+            if (il >= model.hparams.n_layer()) {
+                continue;
+            }
+
             bind(state, layer.ffn_gate_up_exps, n_slots);
             bind(state, layer.ffn_gate_exps,    n_slots);
             bind(state, layer.ffn_up_exps,      n_slots);
