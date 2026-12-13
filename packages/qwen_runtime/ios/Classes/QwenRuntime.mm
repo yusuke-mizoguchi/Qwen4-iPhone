@@ -457,6 +457,11 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
         diagAppend(text);
       }
     }, nullptr);
+    // Experiment switch: an Info.plist key set at packaging time turns off the
+    // Metal 4 tensor kernels so their output can be compared with the classic path.
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"QwenMetalTensorDisable"] boolValue]) {
+      setenv("GGML_METAL_TENSOR_DISABLE", "1", 1);
+    }
     llama_backend_init();
   });
   const auto metal = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);

@@ -2,6 +2,11 @@ name: Build unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      metal_tensor_disable:
+        description: 'Turn off the Metal 4 tensor kernels (experiment)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,6 +48,10 @@ jobs:
         run: |
           mkdir -p out/Payload
           cp -R build/ios/iphoneos/Runner.app out/Payload/
+          if [ "${{ inputs.metal_tensor_disable }}" = "true" ]; then
+            /usr/libexec/PlistBuddy -c "Add :QwenMetalTensorDisable bool true" out/Payload/Runner.app/Info.plist
+            /usr/libexec/PlistBuddy -c "Print :QwenMetalTensorDisable" out/Payload/Runner.app/Info.plist
+          fi
           # Impactor reads the entitlements it requests from the binary, so embed them
           # with an ad-hoc signature (Impactor re-signs everything afterwards).
           for f in out/Payload/Runner.app/Frameworks/*.framework; do
