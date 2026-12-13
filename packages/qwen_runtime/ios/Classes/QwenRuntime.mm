@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,21 @@ extern "C" void ggml_metal_clear_last_error();
 extern "C" void stackchan_flash_moe_register_slot_tensor(int, const char *, ggml_tensor *) {}
 
 namespace {
+// Diagnostics: keep the last runtime warnings so a load failure can show them.
+std::mutex gDiagMutex;
+std::string gDiagLog;
+void diagAppend(const char *text) {
+  std::lock_guard<std::mutex> lock(gDiagMutex);
+  gDiagLog += text;
+  if (gDiagLog.size() > 1200) gDiagLog.erase(0, gDiagLog.size() - 1200);
+}
+std::string diagTake() {
+  std::lock_guard<std::mutex> lock(gDiagMutex);
+  std::string out;
+  out.swap(gDiagLog);
+  return out;
+}
+
 using Clock = std::chrono::steady_clock;
 constexpr uint64_t GiB = 1024ULL * 1024 * 1024;
 constexpr int MaxFP16Context = 65536;
@@ -436,7 +452,10 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
   static dispatch_once_t token;
   dispatch_once(&token, ^{
     llama_log_set([](ggml_log_level level, const char *text, void *) {
-      if (level >= GGML_LOG_LEVEL_WARN && text) NSLog(@"Qwen runtime: %s", text);
+      if (level >= GGML_LOG_LEVEL_WARN && text) {
+        NSLog(@"Qwen runtime: %s", text);
+        diagAppend(text);
+      }
     }, nullptr);
     llama_backend_init();
   });
@@ -470,6 +489,7 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
   };
   params.progress_callback_user_data = (__bridge void *)shouldContinue;
   ggml_metal_clear_last_error();
+  diagTake();
   if (paths.size() == 1) {
     state->model = llama_model_load_from_file(paths.front().c_str(), params);
   } else {
@@ -480,7 +500,11 @@ std::unique_ptr<Session> loadModel(const std::vector<std::string> &paths, int re
     state->model = llama_model_load_from_splits(splits.data(), splits.size(), params);
   }
   if (!state->model) {
-    if (shouldContinue()) metalFailure(error, QwenErrorLoad, @"Could not open the Qwen4 model.");
+    const std::string log = diagTake();
+    NSString *diag = [NSString stringWithFormat:
+        @"Could not open the Qwen4 model. [diag avail=%llu MB, files=%zu] %s",
+        (unsigned long long)(available / (1024 * 1024)), paths.size(), log.c_str()];
+    if (shouldContinue()) metalFailure(error, QwenErrorLoad, diag);
     return nullptr;
   }
   const int architectureSize = 32;
