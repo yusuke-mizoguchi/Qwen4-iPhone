@@ -777,7 +777,7 @@ NSDictionary *generateSpeculative(Session &state, NSDictionary *request, int max
   if (!_session || _session->modelPaths != paths || _session->modelVersion != version ||
       _session->useQ8Cache != useQ8Cache || _session->mtpRequested != useMTP) {
     _session.reset();
-    NSError *mtpError = nil;
+    NSError *__autoreleasing mtpError = nil;
     _session = loadModel(paths, batchSize, useQ8Cache, useMTP, shouldContinue, useMTP ? &mtpError : error);
     if (!_session && useMTP && shouldContinue()) {
       // Never let the experimental switch make the model unusable: load it without MTP.
