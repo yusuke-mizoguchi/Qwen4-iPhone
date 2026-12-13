@@ -606,12 +606,16 @@ bool initializeContext(Session &state, int contextSize, int batchSize, NSError *
   state.clearContext();
   const int requested = std::min({state.batchLimit, batchSize, contextSize});
   int candidate = requested;
+  // With the MTP layer loaded, first try a context that can roll back drafts; if that cannot be
+  // allocated, fall back to an ordinary context so the model stays usable, and keep the reason.
+  bool withMTP = state.mtpLoaded;
+  diagTake();
   while (true) {
     auto params = llama_context_default_params();
     params.n_ctx = contextSize;
     params.n_batch = params.n_ubatch = candidate;
     params.n_threads = params.n_threads_batch = Threads;
-    if (state.mtpLoaded) {
+    if (withMTP) {
       params.n_rs_seq = DraftMax;
       const auto limits = common_speculative_get_output_limits(candidate, 1, DraftMax);
       params.n_outputs_max = limits.total;
@@ -628,13 +632,29 @@ bool initializeContext(Session &state, int contextSize, int batchSize, NSError *
       state.batchSize = candidate;
       state.requestedContext = contextSize;
       state.requestedBatch = batchSize;
-      if (state.mtpLoaded) setUpSpeculative(state);
+      if (withMTP) setUpSpeculative(state);
       return true;
     }
-    if (candidate <= 32) break;
-    candidate = candidate > 64 ? 64 : 32;
+    if (candidate > 32) {
+      candidate = candidate > 64 ? 64 : 32;
+      continue;
+    }
+    if (withMTP) {
+#if TARGET_OS_IOS
+      const auto availableMB = (unsigned long long)(os_proc_available_memory() / (1024 * 1024));
+#else
+      const unsigned long long availableMB = 0;
+#endif
+      state.mtpNote = "MTP context failed (avail " + std::to_string(availableMB) + " MB): " + diagTail();
+      withMTP = false;
+      candidate = requested;
+      continue;
+    }
+    break;
   }
-  return metalFailure(error, QwenErrorMemory, @"Could not allocate the Qwen4 context. Try a smaller context or close other apps.");
+  const std::string log = diagTail(400);
+  return metalFailure(error, QwenErrorMemory, [NSString stringWithFormat:
+      @"Could not allocate the Qwen4 context. Try a smaller context or close other apps. %s", log.c_str()]);
 }
 
 // Generates with MTP speculative decoding: the MTP head drafts up to DraftMax tokens,
